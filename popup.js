@@ -53,7 +53,7 @@ async function syncSettingsToPage() {
     });
 
     if (response?.ok) {
-      setStatus('Settings saved. Open another chat or reload this one.');
+      setStatus('Settings applied. Live trimming is active.');
     } else {
       setStatus('Open a ChatGPT conversation tab first.');
     }
@@ -85,8 +85,8 @@ async function hydrate() {
 
   setStatus(
     settings.enabled
-      ? 'Pre-render trimming is enabled.'
-      : 'Pre-render trimming is disabled.',
+      ? 'Pagination-aware trimming is enabled.'
+      : 'Pagination-aware trimming is disabled.',
   );
 }
 

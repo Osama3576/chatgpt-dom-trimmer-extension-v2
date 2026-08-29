@@ -17,7 +17,8 @@
 
 body {
   margin: 0;
-  min-width: 360px;
+  width: 420px;
+  min-width: 420px;
   background: linear-gradient(180deg, #0b1020 0%, #0d1430 100%);
   color: var(--text);
   font:
@@ -31,10 +32,16 @@ body {
 
 .topbar {
   display: flex;
-  align-items: center;
+  align-items: flex-start;
   justify-content: space-between;
   gap: 14px;
   margin-bottom: 14px;
+}
+
+/* Allow the title area to shrink without pushing the toggle outside. */
+.topbar > div:first-child {
+  flex: 1 1 auto;
+  min-width: 0;
 }
 
 h1 {
@@ -144,8 +151,11 @@ button:hover {
 .switch {
   position: relative;
   display: inline-flex;
+  flex: 0 0 54px;
   width: 54px;
+  min-width: 54px;
   height: 32px;
+  margin-top: 2px;
 }
 
 .switch input {
@@ -182,4 +192,19 @@ button:hover {
 
 .switch input:checked + .slider::before {
   transform: translateX(22px);
+}
+
+
+/* Keep checkbox text aligned and readable. */
+.checkbox-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 9px;
+  cursor: pointer;
+  line-height: 1.35;
+}
+
+.checkbox-row input {
+  flex: 0 0 auto;
+  margin: 2px 0 0;
 }

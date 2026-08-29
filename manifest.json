@@ -1,9 +1,11 @@
 {
   "manifest_version": 3,
   "name": "ChatGPT Response Trimmer - Reduce Lag",
-  "version": "2.0.2",
-  "description": "Reduce lag in long ChatGPT chats by trimming conversation data before it is rendered.",
-  "permissions": ["storage"],
+  "version": "3.0.1",
+  "description": "Keep recent ChatGPT exchanges fast by trimming paginated conversation data and blocking older lazy-loaded history.",
+  "permissions": [
+    "storage"
+  ],
   "host_permissions": [
     "https://chatgpt.com/*",
     "https://chat.openai.com/*"
@@ -29,7 +31,9 @@
         "https://chatgpt.com/*",
         "https://chat.openai.com/*"
       ],
-      "js": ["page-hook.js"],
+      "js": [
+        "page-hook.js"
+      ],
       "run_at": "document_start",
       "world": "MAIN"
     },
@@ -38,7 +42,9 @@
         "https://chatgpt.com/*",
         "https://chat.openai.com/*"
       ],
-      "js": ["content.js"],
+      "js": [
+        "content.js"
+      ],
       "run_at": "document_start"
     }
   ]

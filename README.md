@@ -1,27 +1,29 @@
-# ChatGPT Response Trimmer
+# ChatGPT Response Trimmer v3
 
-A Chrome extension for private use that tries to reduce lag in very long ChatGPT conversations by trimming conversation data **before** the page renders it.
+A private Chrome extension updated for ChatGPT's paginated conversation loading.
 
-## How it works
+## Current ChatGPT behavior
 
-- Injects a page-level hook at `document_start`
-- Intercepts likely ChatGPT conversation responses
-- Trims payloads to the last **N assistant replies** before the page consumes them
-- Optionally keeps the matching user prompts
-- Uses a small badge to confirm when the hook is active or when trimming happens
+ChatGPT now loads only a recent page of conversation messages initially. Older messages are fetched later from a `/messages?before=...` endpoint when the user scrolls upward.
 
-## Important notes
+## How this version works
 
-- This version is designed for chats opened **after** the hook is already active.
-- If you change settings in the popup, reload the current chat so the new settings apply from the beginning.
-- ChatGPT can change its internal request and response format at any time. If that happens, the request detection or payload trimming logic may need another update.
-- This extension does not send chat content to any external server.
+- Installs an early MAIN-world fetch hook at `document_start`
+- Trims the initial paginated conversation payload to the configured recent user/assistant pairs
+- Preserves internal system/tool/reasoning messages that belong to the kept recent suffix
+- Marks older history as exhausted so normal scroll-up pagination stops
+- Safely empties any older `/messages` page that is still requested
+- Uses a lightweight DOM observer only for newly appended live turns
+- Does not patch global `JSON.parse`
+- Does not send conversation content anywhere
 
-## Files
+## Expected behavior
 
-- `manifest.json`
-- `content.js`
-- `page-hook.js`
-- `popup.html`
-- `popup.css`
-- `popup.js`
+With `Keep last assistant replies = 2` and prompt preservation enabled, the visible recent window should remain approximately:
+
+- user
+- assistant
+- user
+- assistant
+
+Older history will not load while the extension is enabled. Disable the extension and reload the chat if you need to browse older history.

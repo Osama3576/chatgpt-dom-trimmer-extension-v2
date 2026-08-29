@@ -1,27 +1,24 @@
 (() => {
-  // Default settings copied into the page's main world.
+  // Default settings mirrored into the page's MAIN world.
   const DEFAULT_SETTINGS = {
     enabled: true,
     keepAssistantReplies: 2,
     preservePrompt: true,
   };
 
-  // Runtime state for the early page hook.
+  // Runtime state for the early network hook.
   const STATE = {
     settings: { ...DEFAULT_SETTINGS },
     hasStarted: false,
     fetchPatched: false,
-    jsonParsePatched: false,
     lastBadgeAt: 0,
     lastBadgeText: '',
   };
 
-  // Emit a badge request to the isolated bridge script.
+  // Emit a badge request to the isolated content script.
   function emitBadge(text, duration = 3000) {
     const now = Date.now();
-    if (text === STATE.lastBadgeText && now - STATE.lastBadgeAt < 1200) {
-      return;
-    }
+    if (text === STATE.lastBadgeText && now - STATE.lastBadgeAt < 1200) return;
 
     STATE.lastBadgeText = text;
     STATE.lastBadgeAt = now;
@@ -33,426 +30,265 @@
     );
   }
 
-  // Listen for settings bridged from the isolated content script.
+  // Clamp the configured pair count to a safe range.
+  function sanitizeKeepCount(value) {
+    const parsed = Number(value);
+    if (!Number.isFinite(parsed)) return DEFAULT_SETTINGS.keepAssistantReplies;
+    return Math.max(1, Math.min(50, Math.floor(parsed)));
+  }
+
+  // Receive settings from the isolated content script.
   function installSettingsBridge() {
     window.addEventListener('CHATGPT_RESPONSE_TRIMMER_SETTINGS', event => {
       const next = event?.detail || {};
-
       STATE.settings.enabled = next.enabled !== false;
       STATE.settings.keepAssistantReplies = sanitizeKeepCount(next.keepAssistantReplies);
       STATE.settings.preservePrompt = next.preservePrompt !== false;
     });
   }
 
-  // Clamp the keep count to a safe range.
-  function sanitizeKeepCount(value) {
-    const parsed = Number(value);
-    if (!Number.isFinite(parsed)) {
-      return DEFAULT_SETTINGS.keepAssistantReplies;
-    }
-
-    return Math.max(1, Math.min(50, Math.floor(parsed)));
-  }
-
-  // Resolve any fetch-like URL into an absolute URL string.
+  // Resolve a fetch input to an absolute URL.
   function toAbsoluteUrl(input) {
     try {
-      if (typeof input === 'string') {
-        return new URL(input, location.href).toString();
-      }
-
-      if (input instanceof URL) {
-        return input.toString();
-      }
-
-      if (input?.url) {
-        return new URL(input.url, location.href).toString();
-      }
+      if (typeof input === 'string') return new URL(input, location.href).toString();
+      if (input instanceof URL) return input.toString();
+      if (input?.url) return new URL(input.url, location.href).toString();
     } catch (_error) {
-      // Ignore URL parsing failures and treat the request as irrelevant.
+      // Ignore malformed or non-standard fetch inputs.
     }
 
     return '';
   }
 
-  // Detect requests that are likely to carry conversation payloads.
-  function isLikelyConversationRequest(url) {
-    if (!url) return false;
+  // Read the effective request method.
+  function getRequestMethod(input, init) {
+    const method = init?.method || input?.method || 'GET';
+    return String(method).toUpperCase();
+  }
+
+  // Match the new paginated initial conversation endpoint.
+  function isInitialConversationRequest(url, method) {
+    if (method !== 'GET' || !url) return false;
 
     try {
       const parsed = new URL(url, location.href);
       if (parsed.origin !== location.origin) return false;
 
-      const path = parsed.pathname.toLowerCase();
-      if (/\/backend-(api|anon)\/(conversation|conversations)(\/|$)/.test(path)) {
-        return true;
-      }
-
-      if (/\/(conversation|conversations)(\/|$)/.test(path)) {
-        return true;
-      }
-
-      if (path.includes('/messages') && path.includes('/conversation')) {
-        return true;
-      }
+      return /^\/backend-api\/conversations\/[^/]+\/?$/i.test(parsed.pathname);
     } catch (_error) {
       return false;
     }
-
-    return false;
   }
 
-  // Normalize a role string into the small set we care about.
-  function normalizeRole(role) {
-    if (typeof role !== 'string') return null;
-    const value = role.toLowerCase();
-    if (value === 'assistant' || value === 'user') return value;
-    return null;
-  }
+  // Match the new lazy-loaded older-message endpoint.
+  function isOlderMessagesRequest(url, method) {
+    if (method !== 'GET' || !url) return false;
 
-  // Read a role from a variety of message-like shapes used by chat payloads.
-  function getRoleFromMessageLike(node) {
-    if (!node || typeof node !== 'object') return null;
+    try {
+      const parsed = new URL(url, location.href);
+      if (parsed.origin !== location.origin) return false;
 
-    const directCandidates = [
-      node.author?.role,
-      node.message?.author?.role,
-      node.role,
-      node.message?.role,
-      node.node?.message?.author?.role,
-    ];
-
-    for (const candidate of directCandidates) {
-      const normalized = normalizeRole(candidate);
-      if (normalized) return normalized;
+      return /^\/backend-api\/conversations\/[^/]+\/messages\/?$/i.test(parsed.pathname);
+    } catch (_error) {
+      return false;
     }
-
-    return null;
   }
 
-  // Return a canonical message object regardless of wrapper shape.
-  function getMessageObject(node) {
-    if (!node || typeof node !== 'object') return null;
-    if (node.message && typeof node.message === 'object') return node.message;
-    return node;
+  // Return a message role only when it is user or assistant.
+  function getRole(message) {
+    const role = message?.author?.role;
+    return role === 'user' || role === 'assistant' ? role : null;
   }
 
-  // Only visible text user/assistant messages should count as exchanges.
-  function isVisibleConversationText(node) {
-    const message = getMessageObject(node);
+  // Detect visible non-empty text messages.
+  function isVisibleTextMessage(message) {
     if (!message || typeof message !== 'object') return false;
 
-    const role = normalizeRole(message.author?.role);
-    if (role !== 'assistant' && role !== 'user') return false;
+    const role = getRole(message);
+    if (!role) return false;
 
-    const metadata = message.metadata || {};
-    if (metadata.is_visually_hidden_from_conversation === true) return false;
-
-    const content = message.content || {};
-    if (content.content_type !== 'text') return false;
-    if (!Array.isArray(content.parts) || !content.parts.length) return false;
-
-    const firstPart = content.parts[0];
-    if (typeof firstPart === 'string') {
-      return firstPart.trim().length > 0;
+    if (message.metadata?.is_visually_hidden_from_conversation === true) {
+      return false;
     }
 
-    return firstPart != null;
-  }
-
-  // Deep-clone mapping nodes safely.
-  function cloneValue(value) {
-    if (typeof structuredClone === 'function') {
-      return structuredClone(value);
+    const content = message.content;
+    if (!content || content.content_type !== 'text' || !Array.isArray(content.parts)) {
+      return false;
     }
 
-    return JSON.parse(JSON.stringify(value));
+    return content.parts.some(part => {
+      if (typeof part === 'string') return part.trim().length > 0;
+      return part != null;
+    });
   }
 
-  // Collapse consecutive visible messages with the same role.
-  // For ChatGPT payloads this is important because a single assistant turn can
-  // produce multiple visible assistant text nodes in a row.
-  function collapseVisibleRoleRuns(entries) {
-    const collapsed = [];
-
-    for (const entry of entries) {
-      const role = getRoleFromMessageLike(entry.value?.message || entry.value);
-      if (!collapsed.length) {
-        collapsed.push({ ...entry, role });
-        continue;
-      }
-
-      const last = collapsed[collapsed.length - 1];
-      if (last.role === role) {
-        collapsed[collapsed.length - 1] = { ...entry, role };
-      } else {
-        collapsed.push({ ...entry, role });
-      }
-    }
-
-    return collapsed;
+  // A complete assistant reply in the new API is normally a visible text node
+  // whose end_turn flag is true. Intermediate assistant text nodes are kept in
+  // the payload, but they do not count as separate replies.
+  function isFinalAssistantReply(message) {
+    return (
+      isVisibleTextMessage(message) &&
+      getRole(message) === 'assistant' &&
+      message.end_turn === true
+    );
   }
 
-  // Build complete user -> assistant pairs from a visible collapsed sequence.
-  function buildVisiblePairs(entries) {
+  // Locate complete user -> final-assistant pairs inside a flat message page.
+  function findCompletePairs(messages) {
     const pairs = [];
-    let pendingUser = null;
+    let pendingUserIndex = null;
 
-    for (const entry of entries) {
-      if (entry.role === 'user') {
-        pendingUser = entry;
+    for (let index = 0; index < messages.length; index += 1) {
+      const message = messages[index];
+
+      if (isVisibleTextMessage(message) && getRole(message) === 'user') {
+        pendingUserIndex = index;
         continue;
       }
 
-      if (entry.role === 'assistant' && pendingUser) {
-        pairs.push([pendingUser, entry]);
-        pendingUser = null;
+      if (pendingUserIndex != null && isFinalAssistantReply(message)) {
+        pairs.push({
+          userIndex: pendingUserIndex,
+          assistantIndex: index,
+        });
+        pendingUserIndex = null;
       }
+    }
+
+    // Some response variants may omit end_turn. Fall back to the last visible
+    // assistant text after each user only when no complete pairs were found.
+    if (pairs.length) return pairs;
+
+    pendingUserIndex = null;
+    let lastAssistantIndex = null;
+
+    for (let index = 0; index < messages.length; index += 1) {
+      const message = messages[index];
+      if (!isVisibleTextMessage(message)) continue;
+
+      const role = getRole(message);
+      if (role === 'user') {
+        if (pendingUserIndex != null && lastAssistantIndex != null) {
+          pairs.push({ userIndex: pendingUserIndex, assistantIndex: lastAssistantIndex });
+        }
+        pendingUserIndex = index;
+        lastAssistantIndex = null;
+      } else if (role === 'assistant' && pendingUserIndex != null) {
+        lastAssistantIndex = index;
+      }
+    }
+
+    if (pendingUserIndex != null && lastAssistantIndex != null) {
+      pairs.push({ userIndex: pendingUserIndex, assistantIndex: lastAssistantIndex });
     }
 
     return pairs;
   }
 
-  // Select the last N complete pairs and flatten them back into message order.
-  function selectLastVisiblePairEntries(entries) {
-    const collapsed = collapseVisibleRoleRuns(entries);
-    const pairs = buildVisiblePairs(collapsed);
-    if (!pairs.length) return [];
+  // Trim the new paginated initial payload while preserving every internal
+  // system/tool/reasoning message that belongs to the kept suffix.
+  function trimInitialPayload(payload) {
+    if (!STATE.settings.enabled || !payload || typeof payload !== 'object') {
+      return { changed: false, removedCount: 0, value: payload };
+    }
+
+    const messages = payload.messages;
+    if (!Array.isArray(messages) || !messages.length) {
+      return { changed: false, removedCount: 0, value: payload };
+    }
+
+    const pairs = findCompletePairs(messages);
+    if (!pairs.length) {
+      return { changed: false, removedCount: 0, value: payload };
+    }
 
     const selectedPairs = pairs.slice(-STATE.settings.keepAssistantReplies);
-    return selectedPairs.flat();
-  }
+    const firstPair = selectedPairs[0];
 
-  // Check whether an array looks like a sequence of visible conversation messages.
-  function looksLikeVisibleMessageArray(items) {
-    if (!Array.isArray(items) || items.length < 3) return false;
+    let startIndex = STATE.settings.preservePrompt
+      ? firstPair.userIndex
+      : firstPair.assistantIndex;
 
-    const sampleIndexes = [0, 1, 2, items.length - 3, items.length - 2, items.length - 1];
-    let checked = 0;
-    let matched = 0;
+    startIndex = Math.max(0, Math.min(startIndex, messages.length - 1));
 
-    for (const index of sampleIndexes) {
-      if (index < 0 || index >= items.length) continue;
-      const value = items[index];
-      if (!value || typeof value !== 'object') continue;
+    const removedCount = startIndex;
+    if (removedCount > 0) {
+      payload.messages = messages.slice(startIndex);
+    }
 
-      checked += 1;
-      if (isVisibleConversationText(value)) {
-        matched += 1;
+    // ChatGPT now lazy-loads older messages while scrolling upward. Once the
+    // requested recent window is loaded, report that there is no previous page
+    // so the UI does not keep fetching and re-growing the DOM.
+    if (payload.page_info && typeof payload.page_info === 'object') {
+      payload.page_info.has_previous_page = false;
+
+      const firstKeptId = payload.messages?.[0]?.id;
+      if (firstKeptId) {
+        payload.page_info.start_cursor = firstKeptId;
       }
     }
-
-    return checked > 0 && matched >= Math.ceil(checked / 2);
-  }
-
-  // Trim a linear message array to the last visible complete pairs.
-  function trimMessageArray(items) {
-    if (!looksLikeVisibleMessageArray(items)) {
-      return { changed: false, keptCount: items.length, removedCount: 0 };
-    }
-
-    const visibleEntries = [];
-    for (let index = 0; index < items.length; index += 1) {
-      if (isVisibleConversationText(items[index])) {
-        visibleEntries.push({ id: String(index), value: items[index] });
-      }
-    }
-
-    const selectedEntries = selectLastVisiblePairEntries(visibleEntries);
-    if (!selectedEntries.length) {
-      return { changed: false, keptCount: items.length, removedCount: 0 };
-    }
-
-    const selectedIndexes = new Set(selectedEntries.map(entry => Number(entry.id)));
-    const trimmed = items.filter((_, index) => selectedIndexes.has(index));
 
     return {
-      changed: trimmed.length !== items.length,
-      keptCount: trimmed.length,
-      removedCount: items.length - trimmed.length,
-      value: trimmed,
+      changed: removedCount > 0,
+      removedCount,
+      value: payload,
     };
   }
 
-  // Walk a mapping payload from current_node backwards, keep only the last N
-  // visible user -> assistant pairs, and rebuild a minimal mapping chain.
-  function trimMappingPayload(container) {
-    const mapping = container?.mapping;
-    const currentNodeId = container?.current_node;
-
-    if (!mapping || typeof mapping !== 'object' || !currentNodeId || !mapping[currentNodeId]) {
-      return { changed: false, keptCount: 0, removedCount: 0 };
+  // If ChatGPT still requests an older page, return an empty older page and
+  // mark history as exhausted. This prevents scroll-up pagination from adding
+  // old messages back into the page.
+  function trimOlderMessagesPayload(payload) {
+    if (!STATE.settings.enabled || !payload || typeof payload !== 'object') {
+      return { changed: false, removedCount: 0, value: payload };
     }
 
-    const chain = [];
-    const visitedIds = new Set();
-    let cursor = currentNodeId;
-    let safety = 0;
-
-    while (cursor && mapping[cursor] && !visitedIds.has(cursor) && safety < 100000) {
-      visitedIds.add(cursor);
-      chain.push({ id: cursor, value: mapping[cursor] });
-      cursor = mapping[cursor]?.parent || null;
-      safety += 1;
+    if (!Array.isArray(payload.messages)) {
+      return { changed: false, removedCount: 0, value: payload };
     }
 
-    chain.reverse();
+    const removedCount = payload.messages.length;
+    payload.messages = [];
 
-    const visibleEntries = chain
-      .filter(entry => isVisibleConversationText(entry.value))
-      .map(entry => ({
-        id: entry.id,
-        value: entry.value,
-        role: getRoleFromMessageLike(entry.value?.message || entry.value),
-      }));
-
-    if (!visibleEntries.length) {
-      return { changed: false, keptCount: chain.length, removedCount: 0 };
+    if (payload.page_info && typeof payload.page_info === 'object') {
+      payload.page_info.has_previous_page = false;
     }
-
-    const selectedVisibleEntries = selectLastVisiblePairEntries(visibleEntries);
-    if (!selectedVisibleEntries.length) {
-      return { changed: false, keptCount: chain.length, removedCount: 0 };
-    }
-
-    const selectedIds = selectedVisibleEntries.map(entry => entry.id);
-    const selectedIdSet = new Set(selectedIds);
-
-    // If all visible text nodes are already within the selected pair window,
-    // there is nothing useful to trim.
-    if (selectedIdSet.size === visibleEntries.length && visibleEntries.length === selectedIds.length) {
-      return { changed: false, keptCount: chain.length, removedCount: 0 };
-    }
-
-    const rootEntry = chain[0];
-    const newMapping = {};
-
-    // Keep a synthetic root entry so the page still has a clean chain root.
-    if (rootEntry) {
-      const clonedRoot = cloneValue(rootEntry.value);
-      clonedRoot.parent = null;
-      clonedRoot.children = selectedIds.length ? [selectedIds[0]] : [];
-      newMapping[rootEntry.id] = clonedRoot;
-    }
-
-    for (let index = 0; index < selectedVisibleEntries.length; index += 1) {
-      const entry = selectedVisibleEntries[index];
-      const cloned = cloneValue(entry.value);
-      const previousId = index === 0 ? rootEntry?.id || null : selectedVisibleEntries[index - 1].id;
-      const nextId = index < selectedVisibleEntries.length - 1 ? selectedVisibleEntries[index + 1].id : null;
-
-      cloned.parent = previousId;
-      cloned.children = nextId ? [nextId] : [];
-      newMapping[entry.id] = cloned;
-    }
-
-    container.mapping = newMapping;
-    container.current_node = selectedVisibleEntries[selectedVisibleEntries.length - 1].id;
 
     return {
-      changed: true,
-      keptCount: Object.keys(newMapping).length,
-      removedCount: chain.length - Object.keys(newMapping).length,
+      changed: removedCount > 0,
+      removedCount,
+      value: payload,
     };
   }
 
-  // Quickly detect whether parsed JSON text is likely to contain conversation data.
-  function couldContainConversationData(text) {
-    if (typeof text !== 'string' || text.length < 900) return false;
-
-    return (
-      (text.includes('"mapping"') && text.includes('"current_node"')) ||
-      (text.includes('"author"') && text.includes('"assistant"') && text.includes('"user"')) ||
-      text.includes('/backend-api/conversation')
-    );
-  }
-
-  // Traverse an object graph and trim any supported conversation containers.
-  function trimConversationPayload(root) {
-    if (!STATE.settings.enabled || !root || typeof root !== 'object') {
-      return { changed: false, keptCount: 0, removedCount: 0, value: root };
-    }
-
-    let changed = false;
-    let keptCount = 0;
-    let removedCount = 0;
-    const stack = [root];
-    const visited = new WeakSet();
-
-    while (stack.length) {
-      const current = stack.pop();
-      if (!current || typeof current !== 'object') continue;
-      if (visited.has(current)) continue;
-      visited.add(current);
-
-      const mappingResult = trimMappingPayload(current);
-      if (mappingResult.changed) {
-        changed = true;
-        keptCount = Math.max(keptCount, mappingResult.keptCount);
-        removedCount += mappingResult.removedCount;
-        continue;
-      }
-
-      if (Array.isArray(current)) {
-        for (const item of current) {
-          if (item && typeof item === 'object') {
-            stack.push(item);
-          }
-        }
-        continue;
-      }
-
-      for (const [key, value] of Object.entries(current)) {
-        if (!value || typeof value !== 'object') continue;
-
-        if (Array.isArray(value)) {
-          const arrayResult = trimMessageArray(value);
-          if (arrayResult.changed) {
-            current[key] = arrayResult.value;
-            changed = true;
-            keptCount = Math.max(keptCount, arrayResult.keptCount);
-            removedCount += arrayResult.removedCount;
-            continue;
-          }
-
-          for (const item of value) {
-            if (item && typeof item === 'object') {
-              stack.push(item);
-            }
-          }
-          continue;
-        }
-
-        stack.push(value);
-      }
-    }
-
-    return { changed, keptCount, removedCount, value: root };
-  }
-
-  // Patch a single Response instance so the page receives trimmed payloads.
-  function patchResponse(response, url) {
-    if (!response || response.__chatgptResponseTrimmerPatched) {
-      return response;
-    }
+  // Patch only the JSON/text readers of a relevant fetch response.
+  function patchResponse(response, kind) {
+    if (!response || response.__chatgptPaginationTrimmerPatched) return response;
 
     const originalJson = response.json.bind(response);
     const originalText = response.text.bind(response);
     const originalClone = response.clone.bind(response);
 
-    Object.defineProperty(response, '__chatgptResponseTrimmerPatched', {
+    Object.defineProperty(response, '__chatgptPaginationTrimmerPatched', {
       value: true,
       configurable: false,
       enumerable: false,
       writable: false,
     });
 
+    function transform(value) {
+      return kind === 'history'
+        ? trimOlderMessagesPayload(value)
+        : trimInitialPayload(value);
+    }
+
     response.json = async () => {
       const value = await originalJson();
-      const result = trimConversationPayload(value);
+      const result = transform(value);
 
       if (result.changed) {
-        emitBadge(`Trimmed ${result.removedCount}`, 3000);
+        const label = kind === 'history' ? 'History blocked' : `Trimmed ${result.removedCount}`;
+        emitBadge(label, 3000);
       }
 
       return result.value;
@@ -460,34 +296,27 @@
 
     response.text = async () => {
       const text = await originalText();
-      if (!couldContainConversationData(text)) {
-        return text;
-      }
 
       try {
-        const parsed = JSON.parse(text);
-        const result = trimConversationPayload(parsed);
+        const value = JSON.parse(text);
+        const result = transform(value);
 
-        if (!result.changed) {
-          return text;
-        }
+        if (!result.changed) return text;
 
-        emitBadge(`Trimmed ${result.removedCount}`, 3000);
+        const label = kind === 'history' ? 'History blocked' : `Trimmed ${result.removedCount}`;
+        emitBadge(label, 3000);
         return JSON.stringify(result.value);
       } catch (_error) {
         return text;
       }
     };
 
-    response.clone = () => {
-      const cloned = originalClone();
-      return patchResponse(cloned, url);
-    };
-
+    response.clone = () => patchResponse(originalClone(), kind);
     return response;
   }
 
-  // Patch fetch early so relevant responses can be trimmed before the page renders them.
+  // Patch fetch at document_start. Unlike the old version, this hook targets
+  // only the two paginated conversation endpoints observed in the current HAR.
   function installFetchHook() {
     if (STATE.fetchPatched || typeof window.fetch !== 'function') return;
     STATE.fetchPatched = true;
@@ -495,41 +324,18 @@
     const originalFetch = window.fetch.bind(window);
 
     window.fetch = async (...args) => {
+      const url = toAbsoluteUrl(args[0]);
+      const method = getRequestMethod(args[0], args[1]);
+      const initialRequest = isInitialConversationRequest(url, method);
+      const historyRequest = isOlderMessagesRequest(url, method);
+
       const response = await originalFetch(...args);
 
-      if (!STATE.settings.enabled) {
-        return response;
-      }
+      if (!STATE.settings.enabled || !response.ok) return response;
+      if (initialRequest) return patchResponse(response, 'initial');
+      if (historyRequest) return patchResponse(response, 'history');
 
-      const url = toAbsoluteUrl(args[0]);
-      if (!isLikelyConversationRequest(url)) {
-        return response;
-      }
-
-      return patchResponse(response, url);
-    };
-  }
-
-  // Patch JSON.parse as a fallback for inline bootstrap data and text-based loaders.
-  function installJsonParseHook() {
-    if (STATE.jsonParsePatched) return;
-    STATE.jsonParsePatched = true;
-
-    const originalParse = JSON.parse;
-
-    JSON.parse = function patchedJsonParse(text, reviver) {
-      const parsed = originalParse.call(this, text, reviver);
-
-      if (!STATE.settings.enabled || !couldContainConversationData(text)) {
-        return parsed;
-      }
-
-      const result = trimConversationPayload(parsed);
-      if (result.changed) {
-        emitBadge(`Trimmed ${result.removedCount}`, 3000);
-      }
-
-      return result.value;
+      return response;
     };
   }
 
@@ -540,7 +346,6 @@
 
     installSettingsBridge();
     installFetchHook();
-    installJsonParseHook();
   }
 
   init();

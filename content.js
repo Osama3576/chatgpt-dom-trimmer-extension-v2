@@ -7,13 +7,16 @@
     showBadge: true,
   };
 
-  // Runtime state for the isolated content script.
+  // Runtime state for settings, badges, and lightweight live DOM trimming.
   const STATE = {
     settings: { ...DEFAULT_SETTINGS },
     badge: null,
     badgeTimer: null,
     queuedBadge: null,
     hasStarted: false,
+    domObserver: null,
+    domTrimTimer: null,
+    domTrimRunning: false,
   };
 
   // Create the floating badge only once.
@@ -44,7 +47,7 @@
     return badge;
   }
 
-  // Hide the badge without removing the element.
+  // Hide the badge without removing it.
   function hideBadge(clearQueuedBadge = false) {
     clearTimeout(STATE.badgeTimer);
     STATE.badgeTimer = null;
@@ -53,13 +56,8 @@
       STATE.badge = document.getElementById('chatgpt-dom-trimmer-badge');
     }
 
-    if (STATE.badge) {
-      STATE.badge.style.display = 'none';
-    }
-
-    if (clearQueuedBadge) {
-      STATE.queuedBadge = null;
-    }
+    if (STATE.badge) STATE.badge.style.display = 'none';
+    if (clearQueuedBadge) STATE.queuedBadge = null;
   }
 
   // Render badge text immediately.
@@ -69,7 +67,7 @@
     STATE.badge.style.display = 'block';
   }
 
-  // Show a temporary badge and queue later messages if needed.
+  // Show a temporary badge and queue one later badge if needed.
   function showTemporaryBadge(text, duration = 3000) {
     if (!STATE.settings.showBadge) return;
 
@@ -84,14 +82,14 @@
       hideBadge();
 
       if (STATE.queuedBadge) {
-        const nextBadge = STATE.queuedBadge;
+        const next = STATE.queuedBadge;
         STATE.queuedBadge = null;
-        showTemporaryBadge(nextBadge.text, nextBadge.duration);
+        showTemporaryBadge(next.text, next.duration);
       }
     }, duration);
   }
 
-  // Remove the badge completely if the extension is disabled.
+  // Remove the badge completely when the extension is disabled.
   function removeBadge() {
     clearTimeout(STATE.badgeTimer);
     STATE.badgeTimer = null;
@@ -99,11 +97,10 @@
 
     const badge = document.getElementById('chatgpt-dom-trimmer-badge');
     if (badge) badge.remove();
-
     STATE.badge = null;
   }
 
-  // Mirror settings from extension storage to the page context.
+  // Mirror settings from extension storage into the page's MAIN world.
   function dispatchSettingsToPage() {
     window.dispatchEvent(
       new CustomEvent('CHATGPT_RESPONSE_TRIMMER_SETTINGS', {
@@ -122,56 +119,160 @@
     STATE.settings = { ...DEFAULT_SETTINGS, ...stored };
   }
 
-  // Listen for badge events emitted by the page-level hook.
+  // Listen for badge events emitted by the MAIN-world network hook.
   function installBadgeBridge() {
     window.addEventListener('CHATGPT_RESPONSE_TRIMMER_BADGE', event => {
       const detail = event?.detail || {};
       const text = typeof detail.text === 'string' ? detail.text : '';
       const duration = Number.isFinite(detail.duration) ? detail.duration : 3000;
-
-      if (!text) return;
-      showTemporaryBadge(text, duration);
+      if (text) showTemporaryBadge(text, duration);
     });
   }
 
-  // Push any updated settings into the page-level hook.
+  // Return the currently rendered ChatGPT conversation turn articles.
+  function getTurnNodes() {
+    return [...document.querySelectorAll('article[data-testid^="conversation-turn-"]')];
+  }
+
+  // Detect the role of a rendered turn.
+  function getTurnRole(turn, fallbackIndex) {
+    const direct = turn.getAttribute?.('data-message-author-role');
+    if (direct === 'user' || direct === 'assistant') return direct;
+
+    const nested = turn.querySelector?.('[data-message-author-role]')
+      ?.getAttribute?.('data-message-author-role');
+    if (nested === 'user' || nested === 'assistant') return nested;
+
+    const srText = (turn.querySelector?.('h6.sr-only')?.textContent || '').toLowerCase();
+    if (srText.includes('assistant') || srText.includes('chatgpt')) return 'assistant';
+    if (srText.includes('user') || srText.includes('you')) return 'user';
+
+    return fallbackIndex % 2 === 0 ? 'user' : 'assistant';
+  }
+
+  // Keep only the configured recent rendered pairs. Because ChatGPT now loads
+  // only a small page of messages, this DOM pass stays lightweight even while
+  // new messages are being appended live.
+  function trimLiveDom() {
+    if (!STATE.settings.enabled || STATE.domTrimRunning) return;
+    STATE.domTrimRunning = true;
+
+    try {
+      const turns = getTurnNodes();
+      if (!turns.length) return;
+
+      const roles = turns.map((turn, index) => getTurnRole(turn, index));
+      const assistantIndexes = [];
+
+      for (let index = 0; index < roles.length; index += 1) {
+        if (roles[index] === 'assistant') assistantIndexes.push(index);
+      }
+
+      if (assistantIndexes.length <= STATE.settings.keepAssistantReplies) return;
+
+      const keptAssistantIndexes = assistantIndexes.slice(-STATE.settings.keepAssistantReplies);
+      let cutoffIndex = keptAssistantIndexes[0];
+
+      if (STATE.settings.preservePrompt) {
+        for (let index = cutoffIndex - 1; index >= 0; index -= 1) {
+          if (roles[index] === 'user') {
+            cutoffIndex = index;
+            break;
+          }
+        }
+      }
+
+      let removed = 0;
+      for (let index = 0; index < cutoffIndex; index += 1) {
+        const turn = turns[index];
+        if (!turn?.isConnected) continue;
+        turn.remove();
+        removed += 1;
+      }
+
+      if (removed > 0) showTemporaryBadge(`Trimmed ${removed}`, 3000);
+    } finally {
+      STATE.domTrimRunning = false;
+    }
+  }
+
+  // Debounce live DOM trimming after relevant turn mutations.
+  function scheduleLiveDomTrim(delay = 140) {
+    clearTimeout(STATE.domTrimTimer);
+    STATE.domTrimTimer = window.setTimeout(trimLiveDom, delay);
+  }
+
+  // Check whether a mutation added a conversation turn or a role-bearing node.
+  function mutationContainsConversationNode(mutation) {
+    for (const node of mutation.addedNodes) {
+      if (!(node instanceof Element)) continue;
+
+      if (
+        node.matches?.('article[data-testid^="conversation-turn-"], [data-message-author-role]') ||
+        node.querySelector?.('article[data-testid^="conversation-turn-"], [data-message-author-role]')
+      ) {
+        return true;
+      }
+    }
+
+    return false;
+  }
+
+  // Observe only relevant live conversation additions. This is intentionally
+  // much lighter than the original full-page DOM trimmer used before pagination.
+  function installLiveDomObserver() {
+    if (STATE.domObserver) return;
+
+    STATE.domObserver = new MutationObserver(mutations => {
+      if (STATE.domTrimRunning) return;
+      if (mutations.some(mutationContainsConversationNode)) {
+        scheduleLiveDomTrim();
+      }
+    });
+
+    STATE.domObserver.observe(document.documentElement, {
+      childList: true,
+      subtree: true,
+    });
+
+    scheduleLiveDomTrim(400);
+  }
+
+  // Sync settings changes immediately and re-trim the small live DOM window.
   function installSettingsSync() {
     chrome.storage.onChanged.addListener((changes, areaName) => {
       if (areaName !== 'local') return;
 
       const relevantKeys = ['enabled', 'keepAssistantReplies', 'preservePrompt', 'showBadge'];
-      let hasRelevantChange = false;
+      let changed = false;
 
       for (const key of relevantKeys) {
         if (!(key in changes)) continue;
         STATE.settings[key] = changes[key].newValue;
-        hasRelevantChange = true;
+        changed = true;
       }
 
-      if (!hasRelevantChange) return;
+      if (!changed) return;
 
-      if (!STATE.settings.enabled) {
-        removeBadge();
-      }
-
+      if (!STATE.settings.enabled) removeBadge();
       dispatchSettingsToPage();
+      scheduleLiveDomTrim(50);
     });
   }
 
-  // Handle manual apply from the popup by syncing current settings.
+  // Allow the popup Apply button to sync settings and trim the current live DOM.
   function installMessageBridge() {
     chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
-      if (message?.type !== 'CHATGPT_DOM_TRIMMER_APPLY') {
-        return false;
-      }
+      if (message?.type !== 'CHATGPT_DOM_TRIMMER_APPLY') return false;
 
       dispatchSettingsToPage();
-      sendResponse({ ok: true, mode: 'pre-render', removedCount: 0 });
+      scheduleLiveDomTrim(0);
+      sendResponse({ ok: true, mode: 'pagination-aware' });
       return false;
     });
   }
 
-  // Start the isolated bridge script once.
+  // Start the isolated bridge once.
   async function init() {
     if (STATE.hasStarted) return;
     STATE.hasStarted = true;
@@ -180,6 +281,7 @@
     installBadgeBridge();
     installSettingsSync();
     installMessageBridge();
+    installLiveDomObserver();
     dispatchSettingsToPage();
 
     if (STATE.settings.enabled && STATE.settings.showBadge) {

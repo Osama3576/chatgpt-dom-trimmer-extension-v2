@@ -14,7 +14,7 @@
       <div class="topbar">
         <div>
           <h1>ChatGPT Response Trimmer</h1>
-          <p class="subtitle">Trim conversation data before it is rendered.</p>
+          <p class="subtitle">Keep only the recent conversation window, including the new lazy-loaded chat format.</p>
         </div>
         <label class="switch" title="Enable or disable response trimming">
           <input id="enabled" type="checkbox" />
@@ -54,8 +54,7 @@
       <section class="card compact info-card">
         <p id="statusText" class="status">Ready.</p>
         <p class="muted">
-          This version works best when a chat is opened after the hook is already
-          active. Reload the current chat to apply new settings immediately.
+          Pagination-aware mode trims the initial message page, blocks older scroll-up history, and keeps new live turns trimmed.
         </p>
       </section>
 
